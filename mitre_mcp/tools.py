@@ -14,7 +14,8 @@ names are deliberately resolved differently:
 
 # Standard library imports
 import logging
-from typing import Literal, cast
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar, cast
 
 # MCP SDK imports
 from mcp.server.mcpserver import Context
@@ -58,6 +59,8 @@ from .validators import (
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # ATT&CK domain selector shared by every tool's input schema — a
 # Literal so the generated inputSchema carries an enum (MCP
@@ -135,16 +138,21 @@ def _domain_indices(ctx: Context, domain: str) -> DomainIndices | None:
     return indices_by_domain.get(domain)
 
 
-def _resolve_paging(limit: int | None, offset: int) -> tuple[int, int]:
-    """Apply the get_techniques paging contract shared by every paged tool."""
+def _tool_input(validate: Callable[..., _T], *args: Any) -> _T:
+    """Run one input validator, reporting a failure as an MCP tool error."""
     try:
-        if limit is None:
-            limit = Config.DEFAULT_PAGE_SIZE
-        limit = validate_limit(limit, Config.MAX_PAGE_SIZE)
-        offset = validate_offset(offset)
+        return validate(*args)
     except ValidationError as e:
         raise ToolError(str(e)) from e
-    return limit, offset
+
+
+def _resolve_paging(limit: int | None, offset: int) -> tuple[int, int]:
+    """Apply the get_techniques paging contract shared by every paged tool."""
+    if limit is None:
+        limit = Config.DEFAULT_PAGE_SIZE
+    return _tool_input(validate_limit, limit, Config.MAX_PAGE_SIZE), _tool_input(
+        validate_offset, offset
+    )
 
 
 def _paginate(items: list | tuple, limit: int, offset: int) -> tuple[list, Pagination]:
@@ -204,10 +212,7 @@ def get_techniques(
 def _get_techniques(ctx: Context, options: GetTechniquesOptions) -> TechniquesPageResult:
     """get_techniques implementation over a packed options object."""
     # Validate inputs
-    try:
-        domain = validate_domain(options["domain"])
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, options["domain"])
     limit, offset = _resolve_paging(options["limit"], options["offset"])
 
     # F-PERF-005: default-argument calls slice the list precomputed at load
@@ -263,10 +268,7 @@ def get_tactics(
         Dictionary containing a list of tactics and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
@@ -314,10 +316,7 @@ def get_groups(
         Dictionary containing a list of groups and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
@@ -367,10 +366,7 @@ def get_software(
         Dictionary containing a list of software and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
@@ -424,11 +420,8 @@ def get_techniques_by_tactic(
         Dictionary containing a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        tactic_shortname = validate_name(tactic_shortname, "tactic_shortname", 50)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    tactic_shortname = _tool_input(validate_name, tactic_shortname, "tactic_shortname", 50)
     limit, offset = _resolve_paging(limit, offset)
 
     data = _entry().get_attack_data(domain, ctx)
@@ -469,11 +462,8 @@ def get_techniques_used_by_group(
         Dictionary containing the group, a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        group_name = validate_name(group_name, "group_name")
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    group_name = _tool_input(validate_name, group_name, "group_name")
     limit, offset = _resolve_paging(limit, offset)
 
     data = _entry().get_attack_data(domain, ctx)
@@ -516,10 +506,7 @@ def get_mitigations(
         Dictionary containing a list of mitigations and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
@@ -566,11 +553,8 @@ def get_techniques_mitigated_by_mitigation(
         Dictionary containing the mitigation, a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        mitigation_name = validate_name(mitigation_name, "mitigation_name")
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    mitigation_name = _tool_input(validate_name, mitigation_name, "mitigation_name")
     limit, offset = _resolve_paging(limit, offset)
 
     data = _entry().get_attack_data(domain, ctx)
@@ -607,11 +591,8 @@ def get_technique_by_id(
         Dictionary containing the technique
     """
     # Validate inputs
-    try:
-        technique_id = validate_technique_id(technique_id)
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    technique_id = _tool_input(validate_technique_id, technique_id)
+    domain = _tool_input(validate_domain, domain)
 
     # O(1) index lookup on every domain (F-PERF-011).
     indices = _domain_indices(ctx, domain)
