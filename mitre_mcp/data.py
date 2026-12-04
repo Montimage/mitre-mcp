@@ -94,6 +94,9 @@ class AttackContext:
     domain_lists: dict[str, DomainLists] = field(default_factory=dict)
     # Cache file backing each lazily loaded domain, keyed by domain name
     domain_paths: dict[str, str] = field(default_factory=dict)
+    # Memoised non-default store queries keyed by (domain, query, arguments).
+    # The stores never change after load; tools._memo_query bounds the size.
+    query_cache: dict[tuple, Any] = field(default_factory=dict, repr=False, compare=False)
     # path -> (data, indices, lists) triple; the lifespan injects a loader
     # resolved through the entry module so tests keep their patch surface.
     # ``None`` falls back to ``_load_domain_bundle``.

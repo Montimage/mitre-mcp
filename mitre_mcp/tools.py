@@ -121,6 +121,29 @@ def _domain_lists(ctx: Context, domain: str) -> DomainLists | None:
     return lists_by_domain.get(domain)
 
 
+# Upper bound on memoised store queries per context. List queries have a
+# handful of argument combinations; tactic lookups are keyed by caller text.
+_QUERY_CACHE_LIMIT = 256
+
+
+def _memo_query(ctx: Context, key: tuple, run: Callable[[], _T]) -> _T:
+    """Return ``run()``, memoised per context under ``key`` while there is room.
+
+    A loaded ATT&CK store never changes, so a query's result depends only on
+    its domain and arguments, all of which ``key`` carries. Contexts without
+    a ``query_cache`` dict (duck-typed test contexts) are never memoised.
+    """
+    cache = getattr(ctx.request_context.lifespan_context, "query_cache", None)
+    if not isinstance(cache, dict):
+        return run()
+    if key in cache:
+        return cast(_T, cache[key])
+    result = run()
+    if len(cache) < _QUERY_CACHE_LIMIT:
+        cache[key] = result
+    return result
+
+
 def _snapshot_or_query(
     ctx: Context, domain: str, name: str, remove_revoked_deprecated: bool, **extra: bool
 ) -> list | tuple:
@@ -134,10 +157,15 @@ def _snapshot_or_query(
     lists = _domain_lists(ctx, domain)
     if lists is not None and not remove_revoked_deprecated and all(extra.values()):
         return cast(tuple, getattr(lists, name))
-    data = _entry().get_attack_data(domain, ctx)
     return cast(
         list,
-        getattr(data, f"get_{name}")(remove_revoked_deprecated=remove_revoked_deprecated, **extra),
+        _memo_query(
+            ctx,
+            (domain, name, remove_revoked_deprecated, *sorted(extra.items())),
+            lambda: getattr(_entry().get_attack_data(domain, ctx), f"get_{name}")(
+                remove_revoked_deprecated=remove_revoked_deprecated, **extra
+            ),
+        ),
     )
 
 
@@ -423,13 +451,18 @@ def get_techniques_by_tactic(
     tactic_shortname = _tool_input(validate_name, tactic_shortname, "tactic_shortname", 50)
     limit, offset = _resolve_paging(limit, offset)
 
-    data = _entry().get_attack_data(domain, ctx)
-    techniques = list(
-        data.get_techniques_by_tactic(
-            tactic_shortname=tactic_shortname,
-            domain=domain,
-            remove_revoked_deprecated=remove_revoked_deprecated,
-        )
+    techniques = _memo_query(
+        ctx,
+        (domain, "techniques_by_tactic", tactic_shortname, remove_revoked_deprecated),
+        lambda: list(
+            _entry()
+            .get_attack_data(domain, ctx)
+            .get_techniques_by_tactic(
+                tactic_shortname=tactic_shortname,
+                domain=domain,
+                remove_revoked_deprecated=remove_revoked_deprecated,
+            )
+        ),
     )
 
     page, pagination = _paginate(techniques, limit, offset)
