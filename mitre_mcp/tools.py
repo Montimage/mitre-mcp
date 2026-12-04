@@ -121,6 +121,26 @@ def _domain_lists(ctx: Context, domain: str) -> DomainLists | None:
     return lists_by_domain.get(domain)
 
 
+def _snapshot_or_query(
+    ctx: Context, domain: str, name: str, remove_revoked_deprecated: bool, **extra: bool
+) -> list | tuple:
+    """Return one domain's object list, sliced from the snapshot when possible.
+
+    Default-argument calls — revoked/deprecated objects kept and every
+    ``extra`` filter (``include_subtechniques``) true — read the list
+    precomputed at load (F-PERF-005); any other call queries the store's
+    ``get_<name>`` with the same arguments.
+    """
+    lists = _domain_lists(ctx, domain)
+    if lists is not None and not remove_revoked_deprecated and all(extra.values()):
+        return cast(tuple, getattr(lists, name))
+    data = _entry().get_attack_data(domain, ctx)
+    return cast(
+        list,
+        getattr(data, f"get_{name}")(remove_revoked_deprecated=remove_revoked_deprecated, **extra),
+    )
+
+
 def _domain_indices(ctx: Context, domain: str) -> DomainIndices | None:
     """Return the precomputed lookup indices for a domain, or None when absent.
 
@@ -217,19 +237,13 @@ def _get_techniques(ctx: Context, options: GetTechniquesOptions) -> TechniquesPa
 
     # F-PERF-005: default-argument calls slice the list precomputed at load
     # instead of re-querying the store.
-    lists = _domain_lists(ctx, domain)
-    if (
-        lists is not None
-        and options["include_subtechniques"]
-        and not options["remove_revoked_deprecated"]
-    ):
-        techniques = lists.techniques
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        techniques = data.get_techniques(
-            include_subtechniques=options["include_subtechniques"],
-            remove_revoked_deprecated=options["remove_revoked_deprecated"],
-        )
+    techniques = _snapshot_or_query(
+        ctx,
+        domain,
+        "techniques",
+        options["remove_revoked_deprecated"],
+        include_subtechniques=options["include_subtechniques"],
+    )
 
     # Apply pagination
     paginated_techniques, pagination = _paginate(techniques, limit, offset)
@@ -272,12 +286,7 @@ def get_tactics(
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        tactics = lists.tactics
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        tactics = data.get_tactics(remove_revoked_deprecated=remove_revoked_deprecated)
+    tactics = _snapshot_or_query(ctx, domain, "tactics", remove_revoked_deprecated)
 
     page, pagination = _paginate(tactics, limit, offset)
 
@@ -320,12 +329,7 @@ def get_groups(
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        groups = lists.groups
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        groups = data.get_groups(remove_revoked_deprecated=remove_revoked_deprecated)
+    groups = _snapshot_or_query(ctx, domain, "groups", remove_revoked_deprecated)
 
     page, pagination = _paginate(groups, limit, offset)
 
@@ -370,12 +374,7 @@ def get_software(
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        software = list(lists.software)
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        software = data.get_software(remove_revoked_deprecated=remove_revoked_deprecated)
+    software = _snapshot_or_query(ctx, domain, "software", remove_revoked_deprecated)
 
     if software_types:
         allowed = {stype.lower() for stype in software_types}
@@ -510,12 +509,7 @@ def get_mitigations(
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        mitigations = lists.mitigations
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        mitigations = data.get_mitigations(remove_revoked_deprecated=remove_revoked_deprecated)
+    mitigations = _snapshot_or_query(ctx, domain, "mitigations", remove_revoked_deprecated)
 
     page, pagination = _paginate(mitigations, limit, offset)
 
