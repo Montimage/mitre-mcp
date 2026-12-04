@@ -20,7 +20,7 @@
     "@langchain/core": "^1.5.1",
     "@langchain/google-genai": "^2.0.0",
     "@langchain/ollama": "^1.0.1",
-    "@langchain/openai": "^1.1.2",
+    "@langchain/openai": "^1.8.6",
     "@modelcontextprotocol/client": "^2.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
