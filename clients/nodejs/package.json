@@ -21,8 +21,8 @@
   "author": "MITRE MCP Team",
   "license": "MIT",
   "dependencies": {
-    "@modelcontextprotocol/client": "^2.0.0",
-    "commander": "^15.0.0"
+    "@modelcontextprotocol/client": "^2.4.0",
+    "commander": "^15.1.0"
   },
   "engines": {
     "node": ">=24"
