@@ -14,7 +14,8 @@ names are deliberately resolved differently:
 
 # Standard library imports
 import logging
-from typing import Literal, cast
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar, cast
 
 # MCP SDK imports
 from mcp.server.mcpserver import Context
@@ -58,6 +59,8 @@ from .validators import (
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # ATT&CK domain selector shared by every tool's input schema — a
 # Literal so the generated inputSchema carries an enum (MCP
@@ -118,6 +121,77 @@ def _domain_lists(ctx: Context, domain: str) -> DomainLists | None:
     return lists_by_domain.get(domain)
 
 
+# Kill chain each domain's tactics belong to — the mapping
+# MitreAttackData.get_techniques_by_tactic filters on.
+_KILL_CHAINS = {
+    "enterprise-attack": "mitre-attack",
+    "mobile-attack": "mitre-mobile-attack",
+    "ics-attack": "mitre-ics-attack",
+}
+
+
+def _in_tactic(technique: dict, tactic_shortname: str, kill_chain: str) -> bool:
+    """The store's kill_chain_phases match, evaluated in Python.
+
+    Like the two stix2 filters MitreAttackData applies, the phase-name and
+    kill-chain-name conditions are each satisfied by any phase, independently.
+    """
+    phases = technique.get("kill_chain_phases")
+    if not isinstance(phases, list):
+        return False
+    return any(p.get("phase_name") == tactic_shortname for p in phases) and any(
+        p.get("kill_chain_name") == kill_chain for p in phases
+    )
+
+
+# Upper bound on memoised store queries per context. List queries have a
+# handful of argument combinations; tactic lookups are keyed by caller text.
+_QUERY_CACHE_LIMIT = 256
+
+
+def _memo_query(ctx: Context, key: tuple, run: Callable[[], _T]) -> _T:
+    """Return ``run()``, memoised per context under ``key`` while there is room.
+
+    A loaded ATT&CK store never changes, so a query's result depends only on
+    its domain and arguments, all of which ``key`` carries. Contexts without
+    a ``query_cache`` dict (duck-typed test contexts) are never memoised.
+    """
+    cache = getattr(ctx.request_context.lifespan_context, "query_cache", None)
+    if not isinstance(cache, dict):
+        return run()
+    if key in cache:
+        return cast(_T, cache[key])
+    result = run()
+    if len(cache) < _QUERY_CACHE_LIMIT:
+        cache[key] = result
+    return result
+
+
+def _snapshot_or_query(
+    ctx: Context, domain: str, name: str, remove_revoked_deprecated: bool, **extra: bool
+) -> list | tuple:
+    """Return one domain's object list, sliced from the snapshot when possible.
+
+    Default-argument calls — revoked/deprecated objects kept and every
+    ``extra`` filter (``include_subtechniques``) true — read the list
+    precomputed at load (F-PERF-005); any other call queries the store's
+    ``get_<name>`` with the same arguments.
+    """
+    lists = _domain_lists(ctx, domain)
+    if lists is not None and not remove_revoked_deprecated and all(extra.values()):
+        return cast(tuple, getattr(lists, name))
+    return cast(
+        list,
+        _memo_query(
+            ctx,
+            (domain, name, remove_revoked_deprecated, *sorted(extra.items())),
+            lambda: getattr(_entry().get_attack_data(domain, ctx), f"get_{name}")(
+                remove_revoked_deprecated=remove_revoked_deprecated, **extra
+            ),
+        ),
+    )
+
+
 def _domain_indices(ctx: Context, domain: str) -> DomainIndices | None:
     """Return the precomputed lookup indices for a domain, or None when absent.
 
@@ -135,16 +209,21 @@ def _domain_indices(ctx: Context, domain: str) -> DomainIndices | None:
     return indices_by_domain.get(domain)
 
 
-def _resolve_paging(limit: int | None, offset: int) -> tuple[int, int]:
-    """Apply the get_techniques paging contract shared by every paged tool."""
+def _tool_input(validate: Callable[..., _T], *args: Any) -> _T:
+    """Run one input validator, reporting a failure as an MCP tool error."""
     try:
-        if limit is None:
-            limit = Config.DEFAULT_PAGE_SIZE
-        limit = validate_limit(limit, Config.MAX_PAGE_SIZE)
-        offset = validate_offset(offset)
+        return validate(*args)
     except ValidationError as e:
         raise ToolError(str(e)) from e
-    return limit, offset
+
+
+def _resolve_paging(limit: int | None, offset: int) -> tuple[int, int]:
+    """Apply the get_techniques paging contract shared by every paged tool."""
+    if limit is None:
+        limit = Config.DEFAULT_PAGE_SIZE
+    return _tool_input(validate_limit, limit, Config.MAX_PAGE_SIZE), _tool_input(
+        validate_offset, offset
+    )
 
 
 def _paginate(items: list | tuple, limit: int, offset: int) -> tuple[list, Pagination]:
@@ -204,27 +283,18 @@ def get_techniques(
 def _get_techniques(ctx: Context, options: GetTechniquesOptions) -> TechniquesPageResult:
     """get_techniques implementation over a packed options object."""
     # Validate inputs
-    try:
-        domain = validate_domain(options["domain"])
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, options["domain"])
     limit, offset = _resolve_paging(options["limit"], options["offset"])
 
     # F-PERF-005: default-argument calls slice the list precomputed at load
     # instead of re-querying the store.
-    lists = _domain_lists(ctx, domain)
-    if (
-        lists is not None
-        and options["include_subtechniques"]
-        and not options["remove_revoked_deprecated"]
-    ):
-        techniques = lists.techniques
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        techniques = data.get_techniques(
-            include_subtechniques=options["include_subtechniques"],
-            remove_revoked_deprecated=options["remove_revoked_deprecated"],
-        )
+    techniques = _snapshot_or_query(
+        ctx,
+        domain,
+        "techniques",
+        options["remove_revoked_deprecated"],
+        include_subtechniques=options["include_subtechniques"],
+    )
 
     # Apply pagination
     paginated_techniques, pagination = _paginate(techniques, limit, offset)
@@ -263,19 +333,11 @@ def get_tactics(
         Dictionary containing a list of tactics and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        tactics = lists.tactics
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        tactics = data.get_tactics(remove_revoked_deprecated=remove_revoked_deprecated)
+    tactics = _snapshot_or_query(ctx, domain, "tactics", remove_revoked_deprecated)
 
     page, pagination = _paginate(tactics, limit, offset)
 
@@ -314,19 +376,11 @@ def get_groups(
         Dictionary containing a list of groups and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        groups = lists.groups
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        groups = data.get_groups(remove_revoked_deprecated=remove_revoked_deprecated)
+    groups = _snapshot_or_query(ctx, domain, "groups", remove_revoked_deprecated)
 
     page, pagination = _paginate(groups, limit, offset)
 
@@ -367,19 +421,11 @@ def get_software(
         Dictionary containing a list of software and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        software = list(lists.software)
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        software = data.get_software(remove_revoked_deprecated=remove_revoked_deprecated)
+    software = _snapshot_or_query(ctx, domain, "software", remove_revoked_deprecated)
 
     if software_types:
         allowed = {stype.lower() for stype in software_types}
@@ -424,20 +470,29 @@ def get_techniques_by_tactic(
         Dictionary containing a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        tactic_shortname = validate_name(tactic_shortname, "tactic_shortname", 50)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    tactic_shortname = _tool_input(validate_name, tactic_shortname, "tactic_shortname", 50)
     limit, offset = _resolve_paging(limit, offset)
 
-    data = _entry().get_attack_data(domain, ctx)
-    techniques = list(
-        data.get_techniques_by_tactic(
-            tactic_shortname=tactic_shortname,
-            domain=domain,
-            remove_revoked_deprecated=remove_revoked_deprecated,
-        )
+    def run() -> list:
+        data = _entry().get_attack_data(domain, ctx)
+        lists = _domain_lists(ctx, domain)
+        if lists is None:
+            return list(
+                data.get_techniques_by_tactic(
+                    tactic_shortname=tactic_shortname,
+                    domain=domain,
+                    remove_revoked_deprecated=remove_revoked_deprecated,
+                )
+            )
+        # Filter the precomputed technique list (store order) instead of
+        # re-scanning the store.
+        kill_chain = _KILL_CHAINS[domain]
+        matched = [t for t in lists.techniques if _in_tactic(t, tactic_shortname, kill_chain)]
+        return data.remove_revoked_deprecated(matched) if remove_revoked_deprecated else matched
+
+    techniques = _memo_query(
+        ctx, (domain, "techniques_by_tactic", tactic_shortname, remove_revoked_deprecated), run
     )
 
     page, pagination = _paginate(techniques, limit, offset)
@@ -469,11 +524,8 @@ def get_techniques_used_by_group(
         Dictionary containing the group, a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        group_name = validate_name(group_name, "group_name")
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    group_name = _tool_input(validate_name, group_name, "group_name")
     limit, offset = _resolve_paging(limit, offset)
 
     data = _entry().get_attack_data(domain, ctx)
@@ -516,19 +568,11 @@ def get_mitigations(
         Dictionary containing a list of mitigations and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
     limit, offset = _resolve_paging(limit, offset)
 
     # F-PERF-005: default-argument calls slice the precomputed list.
-    lists = _domain_lists(ctx, domain)
-    if lists is not None and not remove_revoked_deprecated:
-        mitigations = lists.mitigations
-    else:
-        data = _entry().get_attack_data(domain, ctx)
-        mitigations = data.get_mitigations(remove_revoked_deprecated=remove_revoked_deprecated)
+    mitigations = _snapshot_or_query(ctx, domain, "mitigations", remove_revoked_deprecated)
 
     page, pagination = _paginate(mitigations, limit, offset)
 
@@ -566,11 +610,8 @@ def get_techniques_mitigated_by_mitigation(
         Dictionary containing the mitigation, a list of techniques and pagination metadata
     """
     # Validate inputs
-    try:
-        domain = validate_domain(domain)
-        mitigation_name = validate_name(mitigation_name, "mitigation_name")
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    domain = _tool_input(validate_domain, domain)
+    mitigation_name = _tool_input(validate_name, mitigation_name, "mitigation_name")
     limit, offset = _resolve_paging(limit, offset)
 
     data = _entry().get_attack_data(domain, ctx)
@@ -607,11 +648,8 @@ def get_technique_by_id(
         Dictionary containing the technique
     """
     # Validate inputs
-    try:
-        technique_id = validate_technique_id(technique_id)
-        domain = validate_domain(domain)
-    except ValidationError as e:
-        raise ToolError(str(e)) from e
+    technique_id = _tool_input(validate_technique_id, technique_id)
+    domain = _tool_input(validate_domain, domain)
 
     # O(1) index lookup on every domain (F-PERF-011).
     indices = _domain_indices(ctx, domain)
