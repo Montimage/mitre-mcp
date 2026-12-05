@@ -121,29 +121,6 @@ def _domain_lists(ctx: Context, domain: str) -> DomainLists | None:
     return lists_by_domain.get(domain)
 
 
-# Kill chain each domain's tactics belong to — the mapping
-# MitreAttackData.get_techniques_by_tactic filters on.
-_KILL_CHAINS = {
-    "enterprise-attack": "mitre-attack",
-    "mobile-attack": "mitre-mobile-attack",
-    "ics-attack": "mitre-ics-attack",
-}
-
-
-def _in_tactic(technique: dict, tactic_shortname: str, kill_chain: str) -> bool:
-    """The store's kill_chain_phases match, evaluated in Python.
-
-    Like the two stix2 filters MitreAttackData applies, the phase-name and
-    kill-chain-name conditions are each satisfied by any phase, independently.
-    """
-    phases = technique.get("kill_chain_phases")
-    if not isinstance(phases, list):
-        return False
-    return any(p.get("phase_name") == tactic_shortname for p in phases) and any(
-        p.get("kill_chain_name") == kill_chain for p in phases
-    )
-
-
 # Upper bound on memoised store queries per context. List queries have a
 # handful of argument combinations; tactic lookups are keyed by caller text.
 _QUERY_CACHE_LIMIT = 256
@@ -474,25 +451,18 @@ def get_techniques_by_tactic(
     tactic_shortname = _tool_input(validate_name, tactic_shortname, "tactic_shortname", 50)
     limit, offset = _resolve_paging(limit, offset)
 
-    def run() -> list:
-        data = _entry().get_attack_data(domain, ctx)
-        lists = _domain_lists(ctx, domain)
-        if lists is None:
-            return list(
-                data.get_techniques_by_tactic(
-                    tactic_shortname=tactic_shortname,
-                    domain=domain,
-                    remove_revoked_deprecated=remove_revoked_deprecated,
-                )
-            )
-        # Filter the precomputed technique list (store order) instead of
-        # re-scanning the store.
-        kill_chain = _KILL_CHAINS[domain]
-        matched = [t for t in lists.techniques if _in_tactic(t, tactic_shortname, kill_chain)]
-        return data.remove_revoked_deprecated(matched) if remove_revoked_deprecated else matched
-
     techniques = _memo_query(
-        ctx, (domain, "techniques_by_tactic", tactic_shortname, remove_revoked_deprecated), run
+        ctx,
+        (domain, "techniques_by_tactic", tactic_shortname, remove_revoked_deprecated),
+        lambda: list(
+            _entry()
+            .get_attack_data(domain, ctx)
+            .get_techniques_by_tactic(
+                tactic_shortname=tactic_shortname,
+                domain=domain,
+                remove_revoked_deprecated=remove_revoked_deprecated,
+            )
+        ),
     )
 
     page, pagination = _paginate(techniques, limit, offset)
